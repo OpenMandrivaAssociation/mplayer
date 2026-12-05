@@ -1,0 +1,165 @@
+--- mplayer/configure	2025-04-01 21:53:08.000000000 +0200
++++ mplayer/configure	2026-12-05 19:58:43.878698099 +0100
+@@ -8408,7 +8408,7 @@
+ 
+ CFLAGS="$CFLAGS -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE"
+ 
+-CXXFLAGS=" $CFLAGS -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -std=c++98"
++CXXFLAGS=" $CFLAGS -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -std=c++17 -Wno-reserved-user-defined-literal"
+ 
+ echocheck "DVD support (libdvdnav)"
+ if test "$_dvdnav" = auto ; then
+--- mplayer/libmpdemux/demux_rtp.cpp	2013-09-21 18:53:12.000000000 +0200
++++ mplayer/libmpdemux/demux_rtp.cpp	2026-12-05 19:57:59.581925353 +0100
+@@ -19,8 +19,6 @@
+  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+  */
+ 
+-#define RTSPCLIENT_SYNCHRONOUS_INTERFACE 1
+-
+ extern "C" {
+ // on MinGW, we must include windows.h before the things it conflicts
+ #ifdef __MINGW32__    // with.  they are each protected from
+@@ -50,7 +48,7 @@
+   demuxer_t* ourDemuxer() const { return fOurDemuxer; }
+   char const* tag() const { return fTag; }
+ 
+-  char blockingFlag; // used to implement synchronous reads
++  EventLoopWatchVariable blockingFlag; // used to implement synchronous reads
+ 
+   // For A/V synchronization:
+   Boolean prevPacketWasSynchronized;
+@@ -94,14 +92,57 @@
+ 
+ extern "C" char* network_username;
+ extern "C" char* network_password;
+-static char* openURL_rtsp(RTSPClient* client, char const* url) {
++
++// live555 dropped RTSPCLIENT_SYNCHRONOUS_INTERFACE. MPlayer still drives the
++// session from one thread, so send one command and wait for it in the loop.
++struct RtspCmdResult {
++  EventLoopWatchVariable done;
++  int resultCode;
++  char* resultString;
++  RtspCmdResult() : done(0), resultCode(-1), resultString(NULL) {}
++};
++
++static RtspCmdResult* gRtspCmd;
++
++static void rtspCmdHandler(RTSPClient* /*client*/, int resultCode, char* resultString) {
++  gRtspCmd->resultCode = resultCode;
++  gRtspCmd->resultString = resultString;
++  gRtspCmd->done = 1;
++}
++
++static void rtspFinish(UsageEnvironment& env, RtspCmdResult& cmd) {
++  // The handler may already have run if the command could not be sent.
++  if (cmd.done.load() == 0)
++    env.taskScheduler().doEventLoop(&cmd.done);
++  gRtspCmd = NULL;
++}
++
++static void rtspNoteError(UsageEnvironment& env, RtspCmdResult& cmd) {
++  if (cmd.resultCode != 0 && cmd.resultString != NULL)
++    env.setResultMsg(cmd.resultString);
++  delete[] cmd.resultString;
++  cmd.resultString = NULL;
++}
++
++static char* openURL_rtsp(UsageEnvironment& env, RTSPClient* client) {
+   // If we were given a user name (and optional password), then use them:
++  Authenticator authenticator;
++  Authenticator* authenticatorToUse = NULL;
+   if (network_username != NULL) {
+     char const* password = network_password == NULL ? "" : network_password;
+-    return client->describeWithPassword(url, network_username, password);
+-  } else {
+-    return client->describeURL(url);
++    authenticator.setUsernameAndPassword(network_username, password);
++    authenticatorToUse = &authenticator;
++  }
++
++  RtspCmdResult cmd;
++  gRtspCmd = &cmd;
++  client->sendDescribeCommand(rtspCmdHandler, authenticatorToUse);
++  rtspFinish(env, cmd);
++  if (cmd.resultCode != 0) {
++    rtspNoteError(env, cmd);
++    return NULL;
+   }
++  return cmd.resultString;
+ }
+ 
+ static char* openURL_sip(SIPClient* client, char const* url) {
+@@ -146,13 +187,14 @@
+ 	  rtsp_transport_http = demuxer->stream->streaming_ctrl->url->port;
+ 	  rtsp_transport_tcp = 1;
+ 	}
+-	rtspClient = RTSPClient::createNew(*env, verbose, "MPlayer", rtsp_transport_http);
++	rtspClient = RTSPClient::createNew(*env, url, verbose, "MPlayer",
++					   rtsp_transport_http);
+ 	if (rtspClient == NULL) {
+ 	  fprintf(stderr, "Failed to create RTSP client: %s\n",
+ 		  env->getResultMsg());
+ 	  break;
+ 	}
+-	sdpDescription = openURL_rtsp(rtspClient, url);
++	sdpDescription = openURL_rtsp(*env, rtspClient);
+       } else { // SIP
+ 	unsigned char desiredAudioType = 0; // PCMU (use 3 for GSM)
+ 	sipClient = SIPClient::createNew(*env, desiredAudioType, NULL,
+@@ -236,8 +278,14 @@
+ 
+ 	if (rtspClient != NULL) {
+ 	  // Issue a RTSP "SETUP" command on the chosen subsession:
+-	  if (!rtspClient->setupMediaSubsession(*subsession, False,
+-						rtsp_transport_tcp)) break;
++	  RtspCmdResult cmd;
++	  gRtspCmd = &cmd;
++	  rtspClient->sendSetupCommand(*subsession, rtspCmdHandler,
++				       False, rtsp_transport_tcp);
++	  rtspFinish(*env, cmd);
++	  Boolean setupOK = cmd.resultCode == 0;
++	  rtspNoteError(*env, cmd);
++	  if (!setupOK) break;
+ 	  if (!strcmp(subsession->mediumName(), "audio"))
+ 	    audiofound = 1;
+ 	  if (!strcmp(subsession->mediumName(), "video"))
+@@ -248,7 +296,13 @@
+ 
+     if (rtspClient != NULL) {
+       // Issue a RTSP aggregate "PLAY" command on the whole session:
+-      if (!rtspClient->playMediaSession(*mediaSession)) break;
++      RtspCmdResult cmd;
++      gRtspCmd = &cmd;
++      rtspClient->sendPlayCommand(*mediaSession, rtspCmdHandler);
++      rtspFinish(*env, cmd);
++      Boolean playOK = cmd.resultCode == 0;
++      rtspNoteError(*env, cmd);
++      if (!playOK) break;
+     } else if (sipClient != NULL) {
+       sipClient->sendACK(); // to start the stream flowing
+     }
+@@ -637,7 +691,12 @@
+   MediaSession* mediaSession = rtpState->mediaSession;
+   if (mediaSession == NULL) return;
+   if (rtpState->rtspClient != NULL) {
+-    rtpState->rtspClient->teardownMediaSession(*mediaSession);
++    UsageEnvironment& env = mediaSession->envir();
++    RtspCmdResult cmd;
++    gRtspCmd = &cmd;
++    rtpState->rtspClient->sendTeardownCommand(*mediaSession, rtspCmdHandler);
++    rtspFinish(env, cmd);
++    delete[] cmd.resultString;
+   } else if (rtpState->sipClient != NULL) {
+     rtpState->sipClient->sendBYE();
+   }
+@@ -647,7 +706,7 @@
+ 
+ ReadBufferQueue::ReadBufferQueue(MediaSubsession* subsession,
+ 				 demuxer_t* demuxer, char const* tag)
+-  : prevPacketWasSynchronized(False), prevPacketPTS(0.0), otherQueue(NULL),
++  : blockingFlag(0), prevPacketWasSynchronized(False), prevPacketPTS(0.0), otherQueue(NULL),
+     dp(NULL), nextpacket(NULL),
+     pendingDPHead(NULL), pendingDPTail(NULL),
+     fReadSource(subsession == NULL ? NULL : subsession->readSource()),

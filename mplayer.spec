@@ -201,7 +201,7 @@
 Summary:	Movie player for linux
 Name:		mplayer
 Version:	1.6
-Release:	%{rel}%{?extrarelsuffix}5
+Release:	%{rel}%{?extrarelsuffix}6
 License:	GPLv2
 Group:		Video
 Url:		https://www.mplayerhq.hu
@@ -227,6 +227,8 @@ Patch43:	attachment-0001.patch
 Patch44:	mplayer-ffmpeg-8.patch
 # AVCodec.sample_fmts removed in FFmpeg 9
 Patch45:	mplayer-ffmpeg-9-sample-fmts.patch
+# live555 >= 2024.11.28 dropped the synchronous RTSP client API
+Patch46:	mplayer-live555-async.patch
 
 BuildRequires:	make
 BuildRequires:  gettext
@@ -339,7 +341,7 @@ BuildRequires:	pkgconfig(libdts)
 BuildRequires:	lame-devel
 %endif
 %if %{build_live}
-BuildRequires:	pkgconfig(live555)
+BuildRequires:	pkgconfig(live555) >= 2026.12.04
 %endif
 %if %{build_vesa}
 BuildRequires:	libvbe-devel
@@ -508,6 +510,12 @@ export CFLAGS="$CFLAGS -mcpu=7450 -maltivec"
 export CPPFLAGS="-I%{_includedir}/directfb"
 %endif
 export LDFLAGS="%{build_ldflags}"
+%if %{build_live}
+# Public headers need <atomic>. The libraries are linked with the C driver,
+# and mplayer links with $(CC), so libstdc++ is not pulled in on its own.
+export CFLAGS="$CFLAGS $(pkg-config --cflags live555)"
+export LDFLAGS="$LDFLAGS $(pkg-config --libs live555) -lstdc++"
+%endif
 if ! ./configure \
 	--prefix=%{_prefix} \
 	--datadir=%{_datadir}/%{name} \
@@ -568,7 +576,9 @@ if ! ./configure \
 %else
 	--disable-mencoder \
 %endif
-%if ! %{build_live}
+%if %{build_live}
+	--enable-live \
+%else
 	--disable-live \
 %endif
 %if ! %{build_vesa}
