@@ -229,6 +229,8 @@ Patch44:	mplayer-ffmpeg-8.patch
 Patch45:	mplayer-ffmpeg-9-sample-fmts.patch
 # live555 >= 2024.11.28 dropped the synchronous RTSP client API
 Patch46:	mplayer-live555-async.patch
+# FFmpeg 9 removed AVCodecParser.parser_parse
+Patch47:	mplayer-ffmpeg-9-h264-parser.patch
 
 BuildRequires:	make
 BuildRequires:  gettext

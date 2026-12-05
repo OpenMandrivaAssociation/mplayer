@@ -1,0 +1,44 @@
+--- mplayer/libmpdemux/demux_rtp.cpp
++++ mplayer/libmpdemux/demux_rtp.cpp
+@@ -607,7 +607,7 @@
+ #ifdef CONFIG_FFMPEG
+   extern AVCodecParserContext * h264parserctx;
+   int consumed, poutbuf_size = 1;
+-  const uint8_t *poutbuf = NULL;
++  uint8_t *poutbuf = NULL;
+   float lastpts = 0.0;
+ 
+   do {
+@@ -645,10 +645,10 @@
+       bufferQueue->nextpacket = NULL;
+     }
+     if (headersize == 3 && h264parserctx) { // h264
+-      consumed = h264parserctx->parser->parser_parse(h264parserctx,
+-                               avcctx,
++      consumed = av_parser_parse2(h264parserctx, avcctx,
+                                &poutbuf, &poutbuf_size,
+-                               dp->buffer, dp->len);
++                               dp->buffer, dp->len,
++                               AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+ 
+       if (!consumed && !poutbuf_size)
+         return NULL;
+--- mplayer/libmpdemux/demux_rtp_codec.cpp
++++ mplayer/libmpdemux/demux_rtp_codec.cpp
+@@ -139,12 +139,13 @@
+     sh_video->bih = bih = insertVideoExtradata(bih, configData, configLen);
+ #ifdef CONFIG_FFMPEG
+     int fooLen;
+-    const uint8_t* fooData;
++    uint8_t* fooData;
+     h264parserctx = av_parser_init(AV_CODEC_ID_H264);
+     avcctx = avcodec_alloc_context3(NULL);
+     // Pass the config to the parser
+-    h264parserctx->parser->parser_parse(h264parserctx, avcctx,
+-                  &fooData, &fooLen, configData, configLen);
++    av_parser_parse2(h264parserctx, avcctx,
++                  &fooData, &fooLen, configData, configLen,
++                  AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+ #endif
+     delete[] configData;
+     needVideoFrameRate(demuxer, subsession);
